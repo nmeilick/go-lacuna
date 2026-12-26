@@ -218,6 +218,9 @@ Concise contract for developers and coding agents integrating `go-lacuna`:
   - `github.com/nmeilick/go-lacuna` — engine lifecycle, scoped caching, dynamic batching, `Analyze`, `Protect`, `Vault`, mask/token customization, `Bundle.Verify`, `PinnedFiles`.
   - `github.com/nmeilick/go-lacuna/labels` — zero-dependency list and validator for the 10 v10 categories (usable in config validators without linking the encoder).
   - `github.com/nmeilick/go-lacuna/reference` — configurable opaque reference schemes (`Scheme`, `Issuer`, `Restore`) and nested JSON location projection (`Binding`, `ProjectJSON`).
+  - `github.com/nmeilick/go-lacuna/lacunacli` — embed the CLI with `lacunacli.Run("myapp lacuna", args, os.Stdin, os.Stdout, os.Stderr)`.
+    Pass only the arguments after the command path and return its exit code. The name changes help and hints.
+    Both entry points share model files, TOML configuration and `LACUNA_*` settings.
   - `github.com/nmeilick/go-lacuna/cmd/go-lacuna` — standalone Cobra CLI binary.
 - **Categories (`labels.Order()`)**: `CLOUD_KEY`, `AI_API_KEY`, `PAYMENT_SAAS_KEY`, `DEV_CICD_TOKEN`, `DB_CONNECTION_URI`, `PRIVATE_KEY_MATERIAL`, `AUTH_BEARER_JWT`, `SIGNING_APP_SECRET`, `GENERIC_PASSWORD_SECRET`, `WEB_PII_SENSITIVE` (`labels.WebPII`).
 - **Offsets**: `lacuna.Span.Start` and `lacuna.Span.End` are **half-open UTF-8 byte offsets** into `Unit.Text`. CLI JSON findings include both byte offsets (`start`, `end`) and Unicode character offsets (`rune_start`, `rune_end`). Reference suites (`reference.jsonl`) use Unicode character offsets.

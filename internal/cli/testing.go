@@ -54,9 +54,9 @@ func (a *App) testSuiteCommand() *cobra.Command {
 		Long:  "Compare engine output against reference JSONL rows containing text, action (allow or redact), and ranges with label and Unicode character offsets.\nUse --all-tiers to verify numerical parity across every SIMD tier supported by this CPU.",
 		Args:  exactArgs(1, "reference.jsonl"),
 		Example: strings.Join([]string{
-			"  go-lacuna test suite ./reference.jsonl",
-			"  go-lacuna test suite --all-tiers ./reference.jsonl",
-			"  go-lacuna -j test suite ./reference.jsonl",
+			"  " + a.name + " test suite ./reference.jsonl",
+			"  " + a.name + " test suite --all-tiers ./reference.jsonl",
+			"  " + a.name + " -j test suite ./reference.jsonl",
 		}, "\n"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := a.prepare(cmd, true); err != nil {
@@ -246,9 +246,9 @@ func (a *App) testBenchCommand() *cobra.Command {
 		Long:  "Measure warm inference latencies across standard synthetic workloads (short prose, 128/256/512 tokens, 4.8 KB log) or a custom --input file, plus concurrent dynamic batching throughput.",
 		Args:  noArgs,
 		Example: strings.Join([]string{
-			"  go-lacuna test bench",
-			"  go-lacuna -w 1 test bench --iterations 11",
-			"  go-lacuna test bench --all-tiers --concurrent 32",
+			"  " + a.name + " test bench",
+			"  " + a.name + " -w 1 test bench --iterations 11",
+			"  " + a.name + " test bench --all-tiers --concurrent 32",
 		}, "\n"),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := a.prepare(cmd, true); err != nil {

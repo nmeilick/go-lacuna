@@ -9,6 +9,8 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/spf13/cobra"
+
 	"github.com/nmeilick/go-lacuna/internal/matrix"
 )
 
@@ -26,21 +28,20 @@ type App struct {
 	stdout io.Writer
 	stderr io.Writer
 	env    func(string) string
-	args   []string
+	name   string
 
 	globals   globalOptions
 	effective effectiveConfig
 	signals   *signalState
 }
 
-// Main runs the CLI and returns the process exit code.
-func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return NewApp(stdin, stdout, stderr).Run(args)
-}
-
 // NewApp constructs an App backed by the process environment.
-func NewApp(stdin io.Reader, stdout, stderr io.Writer) *App {
+func NewApp(name string, stdin io.Reader, stdout, stderr io.Writer) *App {
+	if name == "" {
+		name = appName
+	}
 	return &App{
+		name:   name,
 		stdin:  stdin,
 		stdout: stdout,
 		stderr: stderr,
@@ -53,9 +54,12 @@ func (a *App) SetEnv(fn func(string) string) { a.env = fn }
 
 // Run executes args and returns the exit status code.
 func (a *App) Run(args []string) int {
-	a.args = normalizeHelpArgs(args)
+	sortCommands := cobra.EnableCommandSorting
+	cobra.EnableCommandSorting = false
+	defer func() { cobra.EnableCommandSorting = sortCommands }()
+
 	root := a.rootCommand()
-	root.SetArgs(a.args)
+	root.SetArgs(normalizeHelpArgs(args))
 	root.SetIn(a.stdin)
 	root.SetOut(a.stdout)
 	root.SetErr(a.stderr)
@@ -97,7 +101,8 @@ func normalizeHelpArgs(args []string) []string {
 		}
 	}
 	if helpIdx < 0 {
-		return append([]string(nil), args...)
+		// Cobra reads os.Args when given nil, including the host program’s arguments.
+		return append([]string{}, args...)
 	}
 	// Preserve command path words before --help while dropping potentially
 	// malformed flag tokens so Cobra displays the target command's help.

@@ -76,7 +76,7 @@ func (a *App) renderError(cmd *cobra.Command, err error) int {
 	st := styles{enabled: a.stderrColor()}
 	fmt.Fprintf(a.stderr, "%s %s\n", st.errorLabel("error:"), err.Error())
 	if cmd != nil && strings.Contains(err.Error(), "unknown command") {
-		fmt.Fprintf(a.stderr, "%s run %q to list commands\n", st.hintLabel("hint:"), appName+" --help")
+		fmt.Fprintf(a.stderr, "%s run %q to list commands\n", st.hintLabel("hint:"), a.name+" --help")
 	}
 	return exitError
 }

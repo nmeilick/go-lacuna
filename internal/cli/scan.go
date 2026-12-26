@@ -43,7 +43,7 @@ func (a *App) openEngine(ctx context.Context) (*lacuna.Engine, error) {
 func (a *App) openEngineWithConcurrency(ctx context.Context, concurrency int) (*lacuna.Engine, error) {
 	dir := a.effective.ModelDir
 	if dir == "" {
-		return nil, newUsageError("no model directory configured", "run 'go-lacuna model download' or pass --model <dir>")
+		return nil, newUsageError("no model directory configured", "run '"+a.name+" model download' or pass --model <dir>")
 	}
 	limits := lacuna.Limits{
 		Workers:    a.effective.Workers,
@@ -66,7 +66,7 @@ func (a *App) openEngineWithConcurrency(ctx context.Context, concurrency int) (*
 		if errors.Is(err, lacuna.ErrBundle) {
 			return nil, newRunError(
 				fmt.Sprintf("cannot open verified v10 INT8 model bundle at %s", dir),
-				"run 'go-lacuna model download' to fetch the pinned files or 'go-lacuna model verify' to diagnose",
+				"run '"+a.name+" model download' to fetch the pinned files or '"+a.name+" model verify' to diagnose",
 				err,
 			)
 		}
@@ -140,17 +140,17 @@ func (a *App) readInputs(args []string, inlineText string, inlineSet bool) ([]in
 	return docs, nil
 }
 
-func buildPolicy(rejectLabels, allowLabels []string) (map[string]lacuna.Action, error) {
+func (a *App) buildPolicy(rejectLabels, allowLabels []string) (map[string]lacuna.Action, error) {
 	policy := make(map[string]lacuna.Action, len(rejectLabels)+len(allowLabels))
 	for _, lbl := range rejectLabels {
 		if !labels.Valid(lbl) {
-			return nil, newUsageError(fmt.Sprintf("unknown label %q in --reject-label", lbl), "run 'go-lacuna model labels' to list valid labels")
+			return nil, newUsageError(fmt.Sprintf("unknown label %q in --reject-label", lbl), "run '"+a.name+" model labels' to list valid labels")
 		}
 		policy[lbl] = lacuna.Reject
 	}
 	for _, lbl := range allowLabels {
 		if !labels.Valid(lbl) {
-			return nil, newUsageError(fmt.Sprintf("unknown label %q in --allow-label", lbl), "run 'go-lacuna model labels' to list valid labels")
+			return nil, newUsageError(fmt.Sprintf("unknown label %q in --allow-label", lbl), "run '"+a.name+" model labels' to list valid labels")
 		}
 		if prev, ok := policy[lbl]; ok && prev == lacuna.Reject {
 			return nil, newUsageError(fmt.Sprintf("label %q cannot appear in both --reject-label and --allow-label", lbl), "")
@@ -241,10 +241,10 @@ func (a *App) scanCommand() *cobra.Command {
 		Short: "Analyze files, stdin, or inline text for secrets",
 		Long:  "Analyze files, stdin (or '-'), or --text for secrets without modifying files.\nRaw secret text is never printed in findings. Exit status is 0 when clean, 1 when findings or unlocated warnings occur, and 2 on error.",
 		Example: strings.Join([]string{
-			"  go-lacuna scan ./deploy.log",
-			"  git diff | go-lacuna scan --context \"$ git diff\"",
-			"  go-lacuna -j scan ./a.txt ./b.txt",
-			"  go-lacuna scan --reject-label PRIVATE_KEY_MATERIAL ./config.yaml",
+			"  " + a.name + " scan ./deploy.log",
+			"  git diff | " + a.name + " scan --context \"$ git diff\"",
+			"  " + a.name + " -j scan ./a.txt ./b.txt",
+			"  " + a.name + " scan --reject-label PRIVATE_KEY_MATERIAL ./config.yaml",
 		}, "\n"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := a.prepare(cmd, true); err != nil {
@@ -258,7 +258,7 @@ func (a *App) scanCommand() *cobra.Command {
 			if !cmd.Flags().Changed("allow-label") {
 				allows = a.effective.AllowLabels
 			}
-			policy, err := buildPolicy(rejects, allows)
+			policy, err := a.buildPolicy(rejects, allows)
 			if err != nil {
 				return err
 			}
@@ -410,10 +410,10 @@ func (a *App) redactCommand() *cobra.Command {
 		Short: "Replace detected secrets with customizable masks",
 		Long:  "Detect and permanently replace secrets using static, labeled, or numbered masks.\nWithout --in-place, redacted text is written to stdout (single input only unless --json is set).",
 		Example: strings.Join([]string{
-			"  cat app.log | go-lacuna redact",
-			"  go-lacuna redact --mask-style labeled ./app.log",
-			"  go-lacuna redact --mask-style numbered --mask-open '<REDACTED_' --mask-close '>' ./app.log",
-			"  go-lacuna redact --in-place --dry-run ./a.log ./b.log",
+			"  cat app.log | " + a.name + " redact",
+			"  " + a.name + " redact --mask-style labeled ./app.log",
+			"  " + a.name + " redact --mask-style numbered --mask-open '<REDACTED_' --mask-close '>' ./app.log",
+			"  " + a.name + " redact --in-place --dry-run ./a.log ./b.log",
 		}, "\n"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := a.prepare(cmd, true); err != nil {
@@ -454,7 +454,7 @@ func (a *App) redactCommand() *cobra.Command {
 				allows = a.effective.AllowLabels
 			}
 
-			policy, err := buildPolicy(rejects, allows)
+			policy, err := a.buildPolicy(rejects, allows)
 			if err != nil {
 				return err
 			}

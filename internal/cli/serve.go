@@ -48,8 +48,8 @@ func (a *App) serveCommand() *cobra.Command {
 		Long:  "Load the pinned v10 INT8 model once and process one JSON request object per line from stdin, writing one compact JSON response object per line to stdout.\n\nEach request accepts: text (required), context, redact, mask, mask_style, mask_open, mask_close, reject_labels, allow_labels, and optional id echoed in the response.",
 		Args:  noArgs,
 		Example: strings.Join([]string{
-			"  printf '{\"text\":\"Password: example\"}\\n' | go-lacuna serve",
-			"  go-lacuna serve --concurrency 8",
+			"  printf '{\"text\":\"Password: example\"}\\n' | " + a.name + " serve",
+			"  " + a.name + " serve --concurrency 8",
 		}, "\n"),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := a.prepare(cmd, true); err != nil {
@@ -94,7 +94,7 @@ func (a *App) serveCommand() *cobra.Command {
 				if len(allows) == 0 {
 					allows = a.effective.AllowLabels
 				}
-				policy, err := buildPolicy(rejects, allows)
+				policy, err := a.buildPolicy(rejects, allows)
 				if err != nil {
 					return serveResponse{ID: req.ID, Error: err.Error()}
 				}

@@ -20,7 +20,7 @@ import (
 func runCLI(t *testing.T, env map[string]string, stdin string, args ...string) (int, string, string) {
 	t.Helper()
 	var out, errBuf bytes.Buffer
-	app := NewApp(strings.NewReader(stdin), &out, &errBuf)
+	app := NewApp(appName, strings.NewReader(stdin), &out, &errBuf)
 	app.SetEnv(func(k string) string {
 		if env != nil {
 			if v, ok := env[k]; ok {
@@ -70,7 +70,7 @@ func TestHelpGroupsCompletionAndParseBypass(t *testing.T) {
 	}
 
 	// Verify no persistent flags exist on the root command (cli-ux contract).
-	app := NewApp(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	app := NewApp(appName, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
 	root := app.rootCommand()
 	if root.PersistentFlags().HasFlags() {
 		t.Fatal("root command must not define persistent flags")

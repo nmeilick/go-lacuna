@@ -100,7 +100,7 @@ func (a *App) resolveConfigPath(explicit string) (string, bool) {
 	return userPath, false
 }
 
-func readAndValidateConfig(path string) (fileConfig, error) {
+func (a *App) readAndValidateConfig(path string) (fileConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fileConfig{}, err
@@ -109,15 +109,15 @@ func readAndValidateConfig(path string) (fileConfig, error) {
 	dec := toml.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
-		return fileConfig{}, newRunError(fmt.Sprintf("invalid config file %s", path), "fix syntax or unknown keys and run 'go-lacuna config validate'", err)
+		return fileConfig{}, newRunError(fmt.Sprintf("invalid config file %s", path), "fix syntax or unknown keys and run '"+a.name+" config validate'", err)
 	}
-	if err := validateFileConfig(cfg, path); err != nil {
+	if err := a.validateFileConfig(cfg, path); err != nil {
 		return fileConfig{}, err
 	}
 	return cfg, nil
 }
 
-func validateFileConfig(cfg fileConfig, path string) error {
+func (a *App) validateFileConfig(cfg fileConfig, path string) error {
 	if cfg.Workers < 0 || cfg.Workers > 32 {
 		return newUsageError(fmt.Sprintf("invalid workers %d in %s", cfg.Workers, path), "valid range: 0 (auto) or 1..32")
 	}
@@ -135,13 +135,13 @@ func validateFileConfig(cfg fileConfig, path string) error {
 	rejectSet := make(map[string]bool, len(cfg.RejectLabels))
 	for _, lbl := range cfg.RejectLabels {
 		if !labels.Valid(lbl) {
-			return newUsageError(fmt.Sprintf("unknown label %q in reject_labels (%s)", lbl, path), "run 'go-lacuna model labels' to list valid labels")
+			return newUsageError(fmt.Sprintf("unknown label %q in reject_labels (%s)", lbl, path), "run '"+a.name+" model labels' to list valid labels")
 		}
 		rejectSet[lbl] = true
 	}
 	for _, lbl := range cfg.AllowLabels {
 		if !labels.Valid(lbl) {
-			return newUsageError(fmt.Sprintf("unknown label %q in allow_labels (%s)", lbl, path), "run 'go-lacuna model labels' to list valid labels")
+			return newUsageError(fmt.Sprintf("unknown label %q in allow_labels (%s)", lbl, path), "run '"+a.name+" model labels' to list valid labels")
 		}
 		if rejectSet[lbl] {
 			return newUsageError(fmt.Sprintf("label %q cannot appear in both reject_labels and allow_labels (%s)", lbl, path), "")
@@ -175,7 +175,7 @@ func (a *App) resolveEffectiveConfig(root *cobra.Command) (effectiveConfig, erro
 	cfgPath, explicit := a.resolveConfigPath(a.globals.configFile)
 	if _, err := os.Stat(cfgPath); err == nil {
 		eff.ConfigPath = cfgPath
-		fc, err := readAndValidateConfig(cfgPath)
+		fc, err := a.readAndValidateConfig(cfgPath)
 		if err != nil {
 			return effectiveConfig{}, err
 		}
@@ -210,7 +210,7 @@ func (a *App) resolveEffectiveConfig(root *cobra.Command) (effectiveConfig, erro
 			eff.Timeout, _ = time.ParseDuration(fc.Timeout)
 		}
 	} else if explicit {
-		return effectiveConfig{}, newRunError(fmt.Sprintf("config file not found: %s", cfgPath), "check --config / LACUNA_CONFIG or run 'go-lacuna config init'", err)
+		return effectiveConfig{}, newRunError(fmt.Sprintf("config file not found: %s", cfgPath), "check --config / LACUNA_CONFIG or run '"+a.name+" config init'", err)
 	}
 
 	// Environment overrides.
@@ -465,9 +465,9 @@ func (a *App) configValidateCommand() *cobra.Command {
 			}
 			p = expandHome(p, a.getenv)
 			if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
-				return newRunError(fmt.Sprintf("config file does not exist: %s", p), "run 'go-lacuna config init' to create one", err)
+				return newRunError(fmt.Sprintf("config file does not exist: %s", p), "run '"+a.name+" config init' to create one", err)
 			}
-			if _, err := readAndValidateConfig(p); err != nil {
+			if _, err := a.readAndValidateConfig(p); err != nil {
 				return err
 			}
 			if a.globals.json {
@@ -501,7 +501,7 @@ func (a *App) configEditCommand() *cobra.Command {
 				target = p
 			}
 			if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-				return newRunError(fmt.Sprintf("config file does not exist: %s", target), "run 'go-lacuna config init' first", err)
+				return newRunError(fmt.Sprintf("config file does not exist: %s", target), "run '"+a.name+" config init' first", err)
 			}
 			editor := a.resolveEditor(editorOverride)
 			if editor == "" {

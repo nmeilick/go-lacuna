@@ -22,24 +22,21 @@ type globalOptions struct {
 	colorSet   bool
 }
 
-func init() {
-	cobra.EnableCommandSorting = false
-}
-
 func (a *App) rootCommand() *cobra.Command {
 	cmd := a.command(&cobra.Command{
 		Use:              appName,
+		Annotations:      map[string]string{cobra.CommandDisplayNameAnnotation: a.name},
 		Short:            "Detect and redact secrets locally with the Lacuna v10 CPU engine",
 		Long:             "Run Lacuna v10 INT8 secret detection and redaction locally on CPU without Python or ONNX Runtime.\n\nRoot flags must appear before the command name; command flags appear after it.",
 		SilenceUsage:     true,
 		SilenceErrors:    true,
 		TraverseChildren: true,
 		Example: strings.Join([]string{
-			"  go-lacuna model download",
-			"  go-lacuna scan ./app.log",
-			"  go-lacuna redact --mask-style labeled ./app.log",
-			"  go-lacuna -j scan --text \"Password: example\"",
-			"  go-lacuna serve",
+			"  " + a.name + " model download",
+			"  " + a.name + " scan ./app.log",
+			"  " + a.name + " redact --mask-style labeled ./app.log",
+			"  " + a.name + " -j scan --text \"Password: example\"",
+			"  " + a.name + " serve",
 		}, "\n"),
 	})
 	cmd.CompletionOptions.HiddenDefaultCmd = true

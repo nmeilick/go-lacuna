@@ -134,9 +134,9 @@ func (a *App) modelDownloadCommand() *cobra.Command {
 		Long:    "Fetch the three pinned Apache-2.0 Lacuna v10 INT8 files from Hugging Face (or --base-url), verify every byte size and SHA-256 checksum, and atomically move them into place.\nExisting files that already match the pinned checksums are skipped unless --force is passed.",
 		Args:    noArgs,
 		Example: strings.Join([]string{
-			"  go-lacuna model download",
-			"  go-lacuna model update --dir /var/lib/lacuna/v10",
-			"  go-lacuna model download --dry-run",
+			"  " + a.name + " model download",
+			"  " + a.name + " model update --dir /var/lib/lacuna/v10",
+			"  " + a.name + " model download --dry-run",
 		}, "\n"),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := a.prepare(cmd, true); err != nil {
@@ -202,7 +202,7 @@ func (a *App) modelDownloadCommand() *cobra.Command {
 					fmt.Fprintf(a.stderr, "downloading %s (%.1f MiB)...\n", spec.Name, float64(spec.Size)/(1<<20))
 				}
 				if err := downloadVerifiedFile(ctx, client, url, targetDir, spec, a.stderr, !a.globals.quiet && a.isTTY(a.stderr)); err != nil {
-					return newRunError(fmt.Sprintf("failed to download %s", spec.Name), "re-run 'go-lacuna model download' to retry", err)
+					return newRunError(fmt.Sprintf("failed to download %s", spec.Name), "re-run '"+a.name+" model download' to retry", err)
 				}
 				results = append(results, dlItem{
 					Name: spec.Name, Size: spec.Size, SHA256: spec.SHA256, Status: "downloaded",
@@ -394,7 +394,7 @@ func (a *App) modelVerifyCommand() *cobra.Command {
 				}
 			}
 			if !allOK {
-				return newRunError(fmt.Sprintf("model bundle verification failed for %s", dir), "run 'go-lacuna model download' to fetch or repair missing/corrupt files", nil)
+				return newRunError(fmt.Sprintf("model bundle verification failed for %s", dir), "run '"+a.name+" model download' to fetch or repair missing/corrupt files", nil)
 			}
 			return nil
 		},
