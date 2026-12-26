@@ -1,0 +1,1165 @@
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+// Constants for AVX2 / AVX-VNNI kernels (16 YMM registers, zero AVX-512 ops).
+DATA ·c256+0(SB)/4, $0xc2aeac50  // -87.33654 (exp clamp low, above FLT_MIN)
+DATA ·c256+4(SB)/4, $0x42b0c0a5  // +88.37626 (exp clamp high)
+DATA ·c256+8(SB)/4, $0x3fb8aa3b  // log2(e)
+DATA ·c256+12(SB)/4, $0x3f317200 // ln2_hi
+DATA ·c256+16(SB)/4, $0x35bfbe8e // ln2_lo
+DATA ·c256+20(SB)/4, $0x3ab60b61 // c6 = 1/720
+DATA ·c256+24(SB)/4, $0x3c088889 // c5 = 1/120
+DATA ·c256+28(SB)/4, $0x3d2aaaab // c4 = 1/24
+DATA ·c256+32(SB)/4, $0x3e2aaaab // c3 = 1/6
+DATA ·c256+36(SB)/4, $0x3f000000 // c2 = 0.5 (also half)
+DATA ·c256+40(SB)/4, $0x3f800000 // 1.0
+DATA ·c256+44(SB)/4, $0x40000000 // 2.0
+DATA ·c256+48(SB)/4, $0x3f3504f3 // 1/sqrt(2)
+DATA ·c256+52(SB)/4, $0x7fffffff // abs mask
+DATA ·c256+56(SB)/4, $0x80000000 // sign mask
+DATA ·c256+60(SB)/4, $0x3ea7ba05 // A&S p
+DATA ·c256+64(SB)/4, $0x3e827906 // a1
+DATA ·c256+68(SB)/4, $0xbe91a98e // a2
+DATA ·c256+72(SB)/4, $0x3fb5f0e3 // a3
+DATA ·c256+76(SB)/4, $0xbfba00e3 // a4
+DATA ·c256+80(SB)/4, $0x3f87dc22 // a5
+DATA ·c256+84(SB)/4, $0x00000000 // reserved
+DATA ·c256+88(SB)/4, $0x00010001 // int16(1), int16(1) for VPMADDWD
+DATA ·c256+92(SB)/4, $0x0000007f // int32(127) for 2^k exponent bias
+DATA ·c256+96(SB)/4, $0x000000ff // int32(255) clamp
+DATA ·c256+100(SB)/4, $0x41800000 // 16.0 (max |x|/sqrt(2) for +Inf GeLU)
+GLOBL ·c256(SB), RODATA|NOPTR, $104
+
+// Shared float64 constants for 2-pass centered LayerNorm statistics.
+DATA ·c256f64+0(SB)/8, $0x3ff0000000000000 // 1.0 (float64)
+DATA ·c256f64+8(SB)/8, $0x3ee4f8b588e368f1 // eps = 1e-5 (float64)
+GLOBL ·c256f64(SB), RODATA|NOPTR, $16
+
+// VEX-encoded 256-bit AVX-VNNI VPDPBUSD ymm_dst, ymm_src1(u8), ymm_src2(s8)
+// Supported on Intel 12th-14th Gen, Core Ultra Series 1/2, and AMD Zen 5.
+#define VEX_VPDPBUSD(dst, s1, s2) \
+	BYTE $0xC4; \
+	BYTE $(((((dst)>>3)^1)<<7) | 0x40 | ((((s2)>>3)^1)<<5) | 0x02); \
+	BYTE $(((((s1)^15)&15)<<3) | 0x05); \
+	BYTE $0x50; \
+	BYTE $(0xC0 | (((dst)&7)<<3) | ((s2)&7))
+
+#define ROWS6 \
+	LEAQ (AX)(CX*4), BX; \
+	CMPQ R8, $2; \
+	CMOVQCS AX, BX; \
+	LEAQ (BX)(CX*4), DX; \
+	CMPQ R8, $3; \
+	CMOVQCS BX, DX; \
+	LEAQ (DX)(CX*4), SI; \
+	CMPQ R8, $4; \
+	CMOVQCS DX, SI; \
+	LEAQ (SI)(CX*4), DI; \
+	CMPQ R8, $5; \
+	CMOVQCS SI, DI; \
+	LEAQ (DI)(CX*4), R9; \
+	CMPQ R8, $6; \
+	CMOVQCS DI, R9
+
+#define ROWS4 \
+	LEAQ (AX)(CX*4), BX; \
+	CMPQ R8, $2; \
+	CMOVQCS AX, BX; \
+	LEAQ (BX)(CX*4), DX; \
+	CMPQ R8, $3; \
+	CMOVQCS BX, DX; \
+	LEAQ (DX)(CX*4), SI; \
+	CMPQ R8, $4; \
+	CMOVQCS DX, SI
+
+#define DEQUANT2(a, b) \
+	VPADDD Y12, a, a; \
+	VPADDD Y13, b, b; \
+	VCVTDQ2PS a, a; \
+	VCVTDQ2PS b, b; \
+	VMULPS Y14, a, a; \
+	VMULPS Y15, b, b
+
+#define STORE2(to, a, b) \
+	VMOVUPS a, 0(to); \
+	VMOVUPS b, 32(to)
+
+// Ping-pong broadcasts across Y14/Y15 hide load latency behind each pair of VEX VPDPBUSD ops.
+#define VNNI256_STEP(wOff, kOff) \
+	VMOVDQU (wOff+0)(R10), Y12; \
+	VMOVDQU (wOff+32)(R10), Y13; \
+	VPBROADCASTD kOff(AX)(R11*4), Y14; \
+	VPBROADCASTD kOff(BX)(R11*4), Y15; \
+	VEX_VPDPBUSD(0, 14, 12); \
+	VEX_VPDPBUSD(1, 14, 13); \
+	VPBROADCASTD kOff(DX)(R11*4), Y14; \
+	VEX_VPDPBUSD(2, 15, 12); \
+	VEX_VPDPBUSD(3, 15, 13); \
+	VPBROADCASTD kOff(SI)(R11*4), Y15; \
+	VEX_VPDPBUSD(4, 14, 12); \
+	VEX_VPDPBUSD(5, 14, 13); \
+	VPBROADCASTD kOff(DI)(R11*4), Y14; \
+	VEX_VPDPBUSD(6, 15, 12); \
+	VEX_VPDPBUSD(7, 15, 13); \
+	VPBROADCASTD kOff(R9)(R11*4), Y15; \
+	VEX_VPDPBUSD(8, 14, 12); \
+	VEX_VPDPBUSD(9, 14, 13); \
+	VEX_VPDPBUSD(10, 15, 12); \
+	VEX_VPDPBUSD(11, 15, 13)
+
+// Intel AVX-VNNI: 6 rows × 16 cols in 12 YMM accumulators (Y0..Y11), 2x K-unrolled.
+TEXT ·intTileAVXVNNI(SB),NOSPLIT,$0-72
+	MOVQ x+8(FP), AX
+	MOVQ w+16(FP), R10
+	MOVQ groups+24(FP), CX
+	MOVQ rows+40(FP), R8
+	ROWS6
+	XORQ R11, R11
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+	VPXOR Y8, Y8, Y8
+	VPXOR Y9, Y9, Y9
+	VPXOR Y10, Y10, Y10
+	VPXOR Y11, Y11, Y11
+	MOVQ CX, R12
+	ANDQ $-2, R12
+	JE vnni256_tail
+vnni256_loop2:
+	VNNI256_STEP(0, 0)
+	VNNI256_STEP(64, 4)
+	ADDQ $128, R10
+	ADDQ $2, R11
+	CMPQ R11, R12
+	JNE vnni256_loop2
+vnni256_tail:
+	CMPQ R11, CX
+	JE vnni256_dequant
+	VNNI256_STEP(0, 0)
+vnni256_dequant:
+
+	MOVQ sums+48(FP), R10
+	MOVQ scales+56(FP), R11
+	MOVL negZero+64(FP), R12
+	MOVD R12, X14
+	VPBROADCASTD X14, Y14
+	VPMULLD 0(R10), Y14, Y12
+	VPMULLD 32(R10), Y14, Y13
+	VBROADCASTSS xScale+68(FP), Y15
+	VMULPS 0(R11), Y15, Y14
+	VMULPS 32(R11), Y15, Y15
+	DEQUANT2(Y0, Y1)
+	DEQUANT2(Y2, Y3)
+	DEQUANT2(Y4, Y5)
+	DEQUANT2(Y6, Y7)
+	DEQUANT2(Y8, Y9)
+	DEQUANT2(Y10, Y11)
+
+	MOVQ dst+0(FP), AX
+	MOVQ stride+32(FP), CX
+	ROWS6
+	STORE2(AX, Y0, Y1)
+	STORE2(BX, Y2, Y3)
+	STORE2(DX, Y4, Y5)
+	STORE2(SI, Y6, Y7)
+	STORE2(DI, Y8, Y9)
+	STORE2(R9, Y10, Y11)
+	VZEROUPPER
+	RET
+
+// AVX2 exact INT8 kernel for weights bounded in [-64, 64] (all Lacuna v10 weights):
+// 4 rows × 16 cols using VPMADDUBSW + VPMADDWD with zero int16 saturation.
+#define AVX2_SAFE_ROW(breg, a, b) \
+	VPMADDUBSW Y8, breg, Y12; \
+	VPMADDUBSW Y9, breg, Y13; \
+	VPMADDWD Y10, Y12, Y12; \
+	VPMADDWD Y10, Y13, Y13; \
+	VPADDD Y12, a, a; \
+	VPADDD Y13, b, b
+
+#define AVX2_SAFE_STEP(wOff, kOff) \
+	VMOVDQU (wOff+0)(R10), Y8; \
+	VMOVDQU (wOff+32)(R10), Y9; \
+	VPBROADCASTD kOff(AX)(R11*4), Y11; \
+	VPBROADCASTD kOff(BX)(R11*4), Y14; \
+	AVX2_SAFE_ROW(Y11, Y0, Y1); \
+	VPBROADCASTD kOff(DX)(R11*4), Y11; \
+	AVX2_SAFE_ROW(Y14, Y2, Y3); \
+	VPBROADCASTD kOff(SI)(R11*4), Y14; \
+	AVX2_SAFE_ROW(Y11, Y4, Y5); \
+	AVX2_SAFE_ROW(Y14, Y6, Y7)
+
+TEXT ·intTileAVX2Safe(SB),NOSPLIT,$0-72
+	MOVQ x+8(FP), AX
+	MOVQ w+16(FP), R10
+	MOVQ groups+24(FP), CX
+	MOVQ rows+40(FP), R8
+	ROWS4
+	XORQ R11, R11
+	VPBROADCASTD ·c256+88(SB), Y10 // 16x int16(1)
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+	MOVQ CX, R12
+	ANDQ $-2, R12
+	JE avx2safe_tail
+avx2safe_loop2:
+	AVX2_SAFE_STEP(0, 0)
+	AVX2_SAFE_STEP(64, 4)
+	ADDQ $128, R10
+	ADDQ $2, R11
+	CMPQ R11, R12
+	JNE avx2safe_loop2
+avx2safe_tail:
+	CMPQ R11, CX
+	JE avx2safe_dequant
+	AVX2_SAFE_STEP(0, 0)
+avx2safe_dequant:
+
+	MOVQ sums+48(FP), R10
+	MOVQ scales+56(FP), R11
+	MOVL negZero+64(FP), R12
+	MOVD R12, X14
+	VPBROADCASTD X14, Y14
+	VPMULLD 0(R10), Y14, Y12
+	VPMULLD 32(R10), Y14, Y13
+	VBROADCASTSS xScale+68(FP), Y15
+	VMULPS 0(R11), Y15, Y14
+	VMULPS 32(R11), Y15, Y15
+	DEQUANT2(Y0, Y1)
+	DEQUANT2(Y2, Y3)
+	DEQUANT2(Y4, Y5)
+	DEQUANT2(Y6, Y7)
+
+	MOVQ dst+0(FP), AX
+	MOVQ stride+32(FP), CX
+	ROWS4
+	STORE2(AX, Y0, Y1)
+	STORE2(BX, Y2, Y3)
+	STORE2(DX, Y4, Y5)
+	STORE2(SI, Y6, Y7)
+	VZEROUPPER
+	RET
+
+// AVX2 wide INT8 kernel for arbitrary [-128, 127] weights: expands u8->i16 and s8->i16
+// so VPMADDWD accumulates exact int32 sums without int16 saturation.
+// Accumulates in lane order [0,1,4,5, 2,3,6,7], then VPERMQ $0xD8 restores [0..7] once at end.
+#define AVX2_WIDE_ROW(src, a, b) \
+	VPBROADCASTD (src)(R11*4), X12; \
+	VPMOVZXBW X12, Y12; \
+	VPMADDWD Y8, Y12, Y13; \
+	VPMADDWD Y9, Y12, Y14; \
+	VPHADDD Y14, Y13, Y13; \
+	VPADDD Y13, a, a; \
+	VPMADDWD Y10, Y12, Y13; \
+	VPMADDWD Y11, Y12, Y14; \
+	VPHADDD Y14, Y13, Y13; \
+	VPADDD Y13, b, b
+
+TEXT ·intTileAVX2Wide(SB),NOSPLIT,$0-72
+	MOVQ x+8(FP), AX
+	MOVQ w+16(FP), R10
+	MOVQ groups+24(FP), CX
+	MOVQ rows+40(FP), R8
+	ROWS4
+	XORQ R11, R11
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+avx2wide_loop:
+	VPMOVSXBW 0(R10), Y8
+	VPMOVSXBW 16(R10), Y9
+	VPMOVSXBW 32(R10), Y10
+	VPMOVSXBW 48(R10), Y11
+	AVX2_WIDE_ROW(AX, Y0, Y1)
+	AVX2_WIDE_ROW(BX, Y2, Y3)
+	AVX2_WIDE_ROW(DX, Y4, Y5)
+	AVX2_WIDE_ROW(SI, Y6, Y7)
+	ADDQ $64, R10
+	INCQ R11
+	CMPQ R11, CX
+	JNE avx2wide_loop
+
+	VPERMQ $0xD8, Y0, Y0
+	VPERMQ $0xD8, Y1, Y1
+	VPERMQ $0xD8, Y2, Y2
+	VPERMQ $0xD8, Y3, Y3
+	VPERMQ $0xD8, Y4, Y4
+	VPERMQ $0xD8, Y5, Y5
+	VPERMQ $0xD8, Y6, Y6
+	VPERMQ $0xD8, Y7, Y7
+
+	MOVQ sums+48(FP), R10
+	MOVQ scales+56(FP), R11
+	MOVL negZero+64(FP), R12
+	MOVD R12, X14
+	VPBROADCASTD X14, Y14
+	VPMULLD 0(R10), Y14, Y12
+	VPMULLD 32(R10), Y14, Y13
+	VBROADCASTSS xScale+68(FP), Y15
+	VMULPS 0(R11), Y15, Y14
+	VMULPS 32(R11), Y15, Y15
+	DEQUANT2(Y0, Y1)
+	DEQUANT2(Y2, Y3)
+	DEQUANT2(Y4, Y5)
+	DEQUANT2(Y6, Y7)
+
+	MOVQ dst+0(FP), AX
+	MOVQ stride+32(FP), CX
+	ROWS4
+	STORE2(AX, Y0, Y1)
+	STORE2(BX, Y2, Y3)
+	STORE2(DX, Y4, Y5)
+	STORE2(SI, Y6, Y7)
+	VZEROUPPER
+	RET
+
+#define FLT256_STEP(wOff, kOff) \
+	VMOVUPS (wOff+0)(R10), Y12; \
+	VMOVUPS (wOff+32)(R10), Y13; \
+	VBROADCASTSS kOff(AX)(R11*4), Y14; \
+	VBROADCASTSS kOff(BX)(R11*4), Y15; \
+	VFMADD231PS Y12, Y14, Y0; \
+	VFMADD231PS Y13, Y14, Y1; \
+	VBROADCASTSS kOff(DX)(R11*4), Y14; \
+	VFMADD231PS Y12, Y15, Y2; \
+	VFMADD231PS Y13, Y15, Y3; \
+	VBROADCASTSS kOff(SI)(R11*4), Y15; \
+	VFMADD231PS Y12, Y14, Y4; \
+	VFMADD231PS Y13, Y14, Y5; \
+	VBROADCASTSS kOff(DI)(R11*4), Y14; \
+	VFMADD231PS Y12, Y15, Y6; \
+	VFMADD231PS Y13, Y15, Y7; \
+	VBROADCASTSS kOff(R9)(R11*4), Y15; \
+	VFMADD231PS Y12, Y14, Y8; \
+	VFMADD231PS Y13, Y14, Y9; \
+	VFMADD231PS Y12, Y15, Y10; \
+	VFMADD231PS Y13, Y15, Y11
+
+TEXT ·floatTileAVX2(SB),NOSPLIT,$0-48
+	MOVQ x+8(FP), AX
+	MOVQ w+16(FP), R10
+	MOVQ groups+24(FP), CX
+	MOVQ rows+40(FP), R8
+	ROWS6
+	XORQ R11, R11
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+	VPXOR Y8, Y8, Y8
+	VPXOR Y9, Y9, Y9
+	VPXOR Y10, Y10, Y10
+	VPXOR Y11, Y11, Y11
+	MOVQ CX, R12
+	ANDQ $-2, R12
+	JE flt256_tail
+flt256_loop2:
+	FLT256_STEP(0, 0)
+	FLT256_STEP(64, 4)
+	ADDQ $128, R10
+	ADDQ $2, R11
+	CMPQ R11, R12
+	JNE flt256_loop2
+flt256_tail:
+	CMPQ R11, CX
+	JE flt256_done
+	FLT256_STEP(0, 0)
+flt256_done:
+
+	MOVQ dst+0(FP), AX
+	MOVQ stride+32(FP), CX
+	ROWS6
+	STORE2(AX, Y0, Y1)
+	STORE2(BX, Y2, Y3)
+	STORE2(DX, Y4, Y5)
+	STORE2(SI, Y6, Y7)
+	STORE2(DI, Y8, Y9)
+	STORE2(R9, Y10, Y11)
+	VZEROUPPER
+	RET
+
+TEXT ·floatAccumAVX2(SB),NOSPLIT,$0-56
+	MOVQ dst+0(FP), AX
+	MOVQ dstStride+40(FP), CX
+	MOVQ rows+48(FP), R8
+	ROWS6
+	VMOVUPS 0(AX), Y0
+	VMOVUPS 32(AX), Y1
+	VMOVUPS 0(BX), Y2
+	VMOVUPS 32(BX), Y3
+	VMOVUPS 0(DX), Y4
+	VMOVUPS 32(DX), Y5
+	VMOVUPS 0(SI), Y6
+	VMOVUPS 32(SI), Y7
+	VMOVUPS 0(DI), Y8
+	VMOVUPS 32(DI), Y9
+	VMOVUPS 0(R9), Y10
+	VMOVUPS 32(R9), Y11
+
+	MOVQ x+8(FP), AX
+	MOVQ w+16(FP), R10
+	MOVQ xStride+32(FP), CX
+	ROWS6
+	MOVQ groups+24(FP), CX
+	XORQ R11, R11
+	MOVQ CX, R12
+	ANDQ $-2, R12
+	JE fltacc256_tail
+fltacc256_loop2:
+	FLT256_STEP(0, 0)
+	FLT256_STEP(64, 4)
+	ADDQ $128, R10
+	ADDQ $2, R11
+	CMPQ R11, R12
+	JNE fltacc256_loop2
+fltacc256_tail:
+	CMPQ R11, CX
+	JE fltacc256_done
+	FLT256_STEP(0, 0)
+fltacc256_done:
+	MOVQ dst+0(FP), AX
+	MOVQ dstStride+40(FP), CX
+	ROWS6
+	STORE2(AX, Y0, Y1)
+	STORE2(BX, Y2, Y3)
+	STORE2(DX, Y4, Y5)
+	STORE2(SI, Y6, Y7)
+	STORE2(DI, Y8, Y9)
+	STORE2(R9, Y10, Y11)
+	VZEROUPPER
+	RET
+
+TEXT ·range8(SB),NOSPLIT,$0-32
+	MOVQ x+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ lo+16(FP), DX
+	MOVQ hi+24(FP), BX
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y4, Y4, Y4
+extrema256:
+	VMOVUPS (AX), Y2
+	VMINPS Y2, Y0, Y0
+	VMAXPS Y2, Y1, Y1
+	VCMPPS $3, Y2, Y2, Y3
+	VORPS Y3, Y4, Y4
+	ADDQ $32, AX
+	SUBQ $8, CX
+	JNE extrema256
+	VMOVUPS Y0, (DX)
+	VMOVUPS Y1, (BX)
+	VPTEST Y4, Y4
+	JE range8_ok
+	MOVL $0x7fc00000, (DX)
+	MOVL $0x7fc00000, (BX)
+range8_ok:
+	VZEROUPPER
+	RET
+
+TEXT ·quantize8(SB),NOSPLIT,$0-32
+	MOVQ dst+0(FP), DX
+	MOVQ x+8(FP), AX
+	MOVQ n+16(FP), CX
+	VBROADCASTSS scale+24(FP), Y0
+	MOVL zero+28(FP), BX
+	MOVD BX, X1
+	VPBROADCASTD X1, Y1
+	VPXOR Y2, Y2, Y2
+	VPBROADCASTD ·c256+96(SB), Y6 // 255
+	MOVQ CX, R8
+	ANDQ $-16, R8
+	JE q256_tail
+q256_loop2:
+	VMOVUPS 0(AX), Y3
+	VMOVUPS 32(AX), Y5
+	VDIVPS Y0, Y3, Y3
+	VDIVPS Y0, Y5, Y5
+	VCVTPS2DQ Y3, Y3
+	VCVTPS2DQ Y5, Y5
+	VPADDD Y1, Y3, Y3
+	VPADDD Y1, Y5, Y5
+	VPMAXSD Y2, Y3, Y3
+	VPMAXSD Y2, Y5, Y5
+	VPMINSD Y6, Y3, Y3
+	VPMINSD Y6, Y5, Y5
+	VEXTRACTI128 $1, Y3, X4
+	VPACKUSDW X4, X3, X3
+	VEXTRACTI128 $1, Y5, X7
+	VPACKUSDW X7, X5, X5
+	VPACKUSWB X5, X3, X3
+	VMOVDQU X3, (DX)
+	ADDQ $64, AX
+	ADDQ $16, DX
+	SUBQ $16, R8
+	JNE q256_loop2
+q256_tail:
+	ANDQ $8, CX
+	JE q256_done
+	VMOVUPS (AX), Y3
+	VDIVPS Y0, Y3, Y3
+	VCVTPS2DQ Y3, Y3
+	VPADDD Y1, Y3, Y3
+	VPMAXSD Y2, Y3, Y3
+	VPMINSD Y6, Y3, Y3
+	VEXTRACTI128 $1, Y3, X4
+	VPACKUSDW X4, X3, X3
+	VPACKUSWB X3, X3, X3
+	VMOVQ X3, (DX)
+q256_done:
+	VZEROUPPER
+	RET
+
+// EXP256(x, k, p, tmp): computes exp(x) -> p using AVX2+FMA.
+// Keeps x as src2 in VMAXPS/VMINPS and uses predicate 5 (NLT_US = !(x < lo))
+// so NaN inputs propagate cleanly instead of collapsing to 0.0.
+#define EXP256(x, k, p, tmp) \
+	VBROADCASTSS ·c256+0(SB), tmp; \
+	VCMPPS $5, tmp, x, p; \
+	VMAXPS x, tmp, x; \
+	VBROADCASTSS ·c256+4(SB), tmp; \
+	VMINPS x, tmp, x; \
+	VBROADCASTSS ·c256+8(SB), tmp; \
+	VMULPS tmp, x, k; \
+	VROUNDPS $0, k, k; \
+	VBROADCASTSS ·c256+12(SB), tmp; \
+	VFNMADD231PS tmp, k, x; \
+	VBROADCASTSS ·c256+16(SB), tmp; \
+	VFNMADD231PS tmp, k, x; \
+	VCVTPS2DQ k, k; \
+	VPBROADCASTD ·c256+92(SB), tmp; \
+	VPADDD tmp, k, k; \
+	VPSLLD $23, k, k; \
+	VBROADCASTSS ·c256+20(SB), tmp; \
+	VBROADCASTSS ·c256+24(SB), Y15; \
+	VFMADD213PS Y15, x, tmp; \
+	VBROADCASTSS ·c256+28(SB), Y15; \
+	VFMADD213PS Y15, x, tmp; \
+	VBROADCASTSS ·c256+32(SB), Y15; \
+	VFMADD213PS Y15, x, tmp; \
+	VBROADCASTSS ·c256+36(SB), Y15; \
+	VFMADD213PS Y15, x, tmp; \
+	VBROADCASTSS ·c256+40(SB), Y15; \
+	VFMADD213PS Y15, x, tmp; \
+	VFMADD213PS Y15, x, tmp; \
+	VMULPS k, tmp, tmp; \
+	VANDPS tmp, p, p
+
+// GELU256(x, out): computes exact-erf GeLU(x) -> out.
+// Clamps t <= 16.0 (keeping t as src2 so NaN propagates while +Inf yields +Inf).
+#define GELU256(x, out) \
+	VPBROADCASTD ·c256+52(SB), Y1; \
+	VANDPS Y1, x, Y1; \
+	VBROADCASTSS ·c256+48(SB), Y2; \
+	VMULPS Y2, Y1, Y1; \
+	VBROADCASTSS ·c256+100(SB), Y2; \
+	VMINPS Y1, Y2, Y1; \
+	VBROADCASTSS ·c256+40(SB), Y2; \
+	VBROADCASTSS ·c256+60(SB), Y3; \
+	VFMADD231PS Y3, Y1, Y2; \
+	VRCPPS Y2, Y3; \
+	VBROADCASTSS ·c256+44(SB), Y4; \
+	VFNMADD231PS Y2, Y3, Y4; \
+	VMULPS Y4, Y3, Y3; \
+	VBROADCASTSS ·c256+44(SB), Y4; \
+	VFNMADD231PS Y2, Y3, Y4; \
+	VMULPS Y4, Y3, Y3; \
+	VBROADCASTSS ·c256+80(SB), Y4; \
+	VBROADCASTSS ·c256+76(SB), Y5; \
+	VFMADD213PS Y5, Y3, Y4; \
+	VBROADCASTSS ·c256+72(SB), Y5; \
+	VFMADD213PS Y5, Y3, Y4; \
+	VBROADCASTSS ·c256+68(SB), Y5; \
+	VFMADD213PS Y5, Y3, Y4; \
+	VBROADCASTSS ·c256+64(SB), Y5; \
+	VFMADD213PS Y5, Y3, Y4; \
+	VMULPS Y3, Y4, Y4; \
+	VMULPS Y1, Y1, Y1; \
+	VPBROADCASTD ·c256+56(SB), Y5; \
+	VXORPS Y5, Y1, Y1; \
+	EXP256(Y1, Y2, Y3, Y6); \
+	VMULPS Y3, Y4, Y4; \
+	VBROADCASTSS ·c256+40(SB), Y2; \
+	VSUBPS Y4, Y2, Y4; \
+	VPBROADCASTD ·c256+56(SB), Y5; \
+	VANDPS Y5, x, Y5; \
+	VXORPS Y5, Y4, Y4; \
+	VADDPS Y2, Y4, Y4; \
+	VBROADCASTSS ·c256+36(SB), Y5; \
+	VMULPS Y5, x, Y5; \
+	VMULPS Y4, Y5, out
+
+TEXT ·geluAVX2(SB),NOSPLIT,$0-16
+	MOVQ x+0(FP), AX
+	MOVQ n+8(FP), CX
+gelu256_loop:
+	VMOVUPS (AX), Y0
+	GELU256(Y0, Y0)
+	VMOVUPS Y0, (AX)
+	ADDQ $32, AX
+	SUBQ $8, CX
+	JNE gelu256_loop
+	VZEROUPPER
+	RET
+
+TEXT ·gegluRowAVX2(SB),NOSPLIT,$0-24
+	MOVQ dst+0(FP), DX
+	MOVQ src+8(FP), AX
+	MOVQ intermediate+16(FP), CX
+	LEAQ (AX)(CX*4), BX
+geglu256_loop:
+	VMOVUPS (AX), Y0
+	GELU256(Y0, Y0)
+	VMULPS (BX), Y0, Y0
+	VMOVUPS Y0, (DX)
+	ADDQ $32, AX
+	ADDQ $32, BX
+	ADDQ $32, DX
+	SUBQ $8, CX
+	JNE geglu256_loop
+	VZEROUPPER
+	RET
+
+#define HSUM256(y, x, tmpX) \
+	VEXTRACTF128 $1, y, tmpX; \
+	VADDPS tmpX, x, x; \
+	VMOVSHDUP x, tmpX; \
+	VADDPS tmpX, x, x; \
+	VMOVHLPS x, x, tmpX; \
+	VADDSS tmpX, x, x
+
+// Horizontal sum of 4 float64 lanes in y -> low float64 in x.
+#define HSUM256_F64(y, x, tmpX) \
+	VEXTRACTF128 $1, y, tmpX; \
+	VADDPD tmpX, x, x; \
+	VUNPCKHPD x, x, tmpX; \
+	VADDSD tmpX, x, x
+
+#define HMAX256(y, x, tmpX) \
+	VEXTRACTF128 $1, y, tmpX; \
+	VMAXPS tmpX, x, x; \
+	VMOVSHDUP x, tmpX; \
+	VMAXPS tmpX, x, x; \
+	VMOVHLPS x, x, tmpX; \
+	VMAXSS tmpX, x, x
+
+#define HMIN256(y, x, tmpX) \
+	VEXTRACTF128 $1, y, tmpX; \
+	VMINPS tmpX, x, x; \
+	VMOVSHDUP x, tmpX; \
+	VMINPS tmpX, x, x; \
+	VMOVHLPS x, x, tmpX; \
+	VMINSS tmpX, x, x
+
+TEXT ·softmaxAVX2(SB),NOSPLIT,$0-16
+	MOVQ x+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ CX, R8
+	ANDQ $7, R8  // tail 0..7
+	MOVQ CX, R9
+	SUBQ R8, R9  // main >= 8
+
+	// Pass 1: max
+	VMOVUPS (AX), Y0
+	MOVQ AX, SI
+	ADDQ $32, SI
+	MOVQ R9, CX
+	SUBQ $8, CX
+	JE sm256_max_tail
+sm256_max_loop:
+	VMAXPS (SI), Y0, Y0
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JNE sm256_max_loop
+sm256_max_tail:
+	HMAX256(Y0, X0, X1)
+	MOVQ R8, CX
+	TESTQ CX, CX
+	JE sm256_max_done
+sm256_max_scalar:
+	VMAXSS (SI), X0, X0
+	ADDQ $4, SI
+	DECQ CX
+	JNE sm256_max_scalar
+sm256_max_done:
+	VBROADCASTSS X0, Y8 // peak
+
+	// Pass 2: exp(x - peak) and sum
+	VPXOR Y9, Y9, Y9
+	MOVQ AX, SI
+	MOVQ R9, CX
+sm256_exp_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS Y8, Y0, Y0
+	EXP256(Y0, Y1, Y2, Y3)
+	VMOVUPS Y2, (SI)
+	VADDPS Y2, Y9, Y9
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JNE sm256_exp_loop
+	HSUM256(Y9, X9, X1)
+	MOVQ R8, CX
+	TESTQ CX, CX
+	JE sm256_sum_done
+	// Scalar tail (<= 7 elems) using scalar lane of EXP256.
+sm256_exp_tail:
+	VMOVSS (SI), X0
+	VSUBSS X8, X0, X0
+	VBROADCASTSS X0, Y0
+	EXP256(Y0, Y1, Y2, Y3)
+	VMOVSS X2, (SI)
+	VADDSS X2, X9, X9
+	ADDQ $4, SI
+	DECQ CX
+	JNE sm256_exp_tail
+sm256_sum_done:
+	VMOVSS ·c256+40(SB), X0
+	VDIVSS X9, X0, X0
+	VBROADCASTSS X0, Y8 // invSum
+
+	// Pass 3: scale
+	MOVQ AX, SI
+	MOVQ R9, CX
+sm256_scale_loop:
+	VMOVUPS (SI), Y0
+	VMULPS Y8, Y0, Y0
+	VMOVUPS Y0, (SI)
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JNE sm256_scale_loop
+	MOVQ R8, CX
+	TESTQ CX, CX
+	JE sm256_done
+sm256_scale_tail:
+	VMOVSS (SI), X0
+	VMULSS X8, X0, X0
+	VMOVSS X0, (SI)
+	ADDQ $4, SI
+	DECQ CX
+	JNE sm256_scale_tail
+sm256_done:
+	VZEROUPPER
+	RET
+
+TEXT ·layerNormAVX2(SB),NOSPLIT,$0-64
+	MOVQ dst+0(FP), DX
+	MOVQ src+8(FP), AX
+	MOVQ gain+16(FP), BX
+	MOVQ bias+24(FP), R10
+	MOVQ rows+32(FP), R8
+	MOVQ width+40(FP), R9
+	MOVQ loOut+48(FP), R11
+	MOVQ hiOut+56(FP), R12
+
+	CVTSQ2SD R9, X10
+	VMOVSD ·c256f64+0(SB), X11 // 1.0 (float64)
+	VDIVSD X10, X11, X10       // invWidth = 1.0 / float64(width)
+	VMOVSD ·c256f64+8(SB), X12 // eps = 1e-5 (float64)
+	VPXOR Y13, Y13, Y13        // sticky NaN mask across range outputs
+	VPXOR Y14, Y14, Y14        // global lo
+	VPXOR Y15, Y15, Y15        // global hi
+
+ln256_row:
+	// Pass 1: mean in float64.
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	MOVQ AX, SI
+	MOVQ R9, CX
+ln256_mean:
+	VCVTPS2PD 0(SI), Y2
+	VCVTPS2PD 16(SI), Y3
+	VADDPD Y2, Y0, Y0
+	VADDPD Y3, Y1, Y1
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JNE ln256_mean
+
+	VADDPD Y1, Y0, Y0
+	HSUM256_F64(Y0, X0, X3)
+	VMULSD X10, X0, X0   // mean64
+	VBROADCASTSD X0, Y6  // [mean64 x 4] (AVX2)
+
+	// Pass 2: centered variance sum((x - mean64)^2) in float64.
+	VPXOR Y1, Y1, Y1
+	VPXOR Y7, Y7, Y7
+	MOVQ AX, SI
+	MOVQ R9, CX
+ln256_var:
+	VCVTPS2PD 0(SI), Y2
+	VCVTPS2PD 16(SI), Y3
+	VSUBPD Y6, Y2, Y2
+	VSUBPD Y6, Y3, Y3
+	VFMADD231PD Y2, Y2, Y1
+	VFMADD231PD Y3, Y3, Y7
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JNE ln256_var
+
+	VADDPD Y7, Y1, Y1
+	HSUM256_F64(Y1, X1, X3)
+	VMULSD X10, X1, X1
+	VADDSD X12, X1, X1
+	VSQRTSD X1, X1, X1
+	VDIVSD X1, X11, X1
+	VCVTSD2SS X0, X0, X0
+	VCVTSD2SS X1, X1, X1
+	VBROADCASTSS X0, Y4
+	VBROADCASTSS X1, Y5
+
+	MOVQ AX, SI
+	MOVQ DX, DI
+	MOVQ BX, R13
+	MOVQ R10, R14
+	MOVQ R9, CX
+	TESTQ R10, R10
+	JNE ln256_norm_bias
+	TESTQ R11, R11
+	JNE ln256_norm_range
+ln256_norm:
+	VMOVUPS (SI), Y2
+	VSUBPS Y4, Y2, Y2
+	VMULPS Y5, Y2, Y2
+	VMULPS (R13), Y2, Y2
+	VMOVUPS Y2, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $32, R13
+	SUBQ $8, CX
+	JNE ln256_norm
+	JMP ln256_next
+
+ln256_norm_range:
+	VMOVUPS (SI), Y2
+	VSUBPS Y4, Y2, Y2
+	VMULPS Y5, Y2, Y2
+	VMULPS (R13), Y2, Y2
+	VMOVUPS Y2, (DI)
+	VMINPS Y2, Y14, Y14
+	VMAXPS Y2, Y15, Y15
+	VCMPPS $3, Y2, Y2, Y6
+	VORPS Y6, Y13, Y13
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $32, R13
+	SUBQ $8, CX
+	JNE ln256_norm_range
+	JMP ln256_next
+
+ln256_norm_bias:
+	VMOVUPS (SI), Y2
+	VSUBPS Y4, Y2, Y2
+	VMULPS Y5, Y2, Y2
+	VMULPS (R13), Y2, Y2
+	VADDPS (R14), Y2, Y2
+	VMOVUPS Y2, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $32, R13
+	ADDQ $32, R14
+	SUBQ $8, CX
+	JNE ln256_norm_bias
+
+ln256_next:
+	LEAQ (AX)(R9*4), AX
+	LEAQ (DX)(R9*4), DX
+	DECQ R8
+	JNE ln256_row
+
+	TESTQ R11, R11
+	JE ln256_done
+	HMIN256(Y14, X14, X3)
+	HMAX256(Y15, X15, X3)
+	VMOVSS X14, (R11)
+	VMOVSS X15, (R12)
+	VPTEST Y13, Y13
+	JE ln256_done
+	MOVL $0x7fc00000, (R11)
+	MOVL $0x7fc00000, (R12)
+ln256_done:
+	VZEROUPPER
+	RET
+
+TEXT ·gegluRangeAVX2(SB),NOSPLIT,$0-48
+	MOVQ dst+0(FP), DX
+	MOVQ src+8(FP), AX
+	MOVQ rows+16(FP), R8
+	MOVQ intermediate+24(FP), R9
+	MOVQ loOut+32(FP), R10
+	MOVQ hiOut+40(FP), R11
+	VPXOR Y12, Y12, Y12
+	VPXOR Y13, Y13, Y13
+	VPXOR Y14, Y14, Y14
+geglur256_row:
+	LEAQ (AX)(R9*4), BX
+	MOVQ R9, CX
+geglur256_loop:
+	VMOVUPS (AX), Y0
+	GELU256(Y0, Y0)
+	VMULPS (BX), Y0, Y0
+	VMOVUPS Y0, (DX)
+	VMINPS Y0, Y13, Y13
+	VMAXPS Y0, Y14, Y14
+	VCMPPS $3, Y0, Y0, Y1
+	VORPS Y1, Y12, Y12
+	ADDQ $32, AX
+	ADDQ $32, BX
+	ADDQ $32, DX
+	SUBQ $8, CX
+	JNE geglur256_loop
+	LEAQ (AX)(R9*4), AX
+	DECQ R8
+	JNE geglur256_row
+	HMIN256(Y13, X13, X1)
+	HMAX256(Y14, X14, X1)
+	VMOVSS X13, (R10)
+	VMOVSS X14, (R11)
+	VPTEST Y12, Y12
+	JE geglur256_done
+	MOVL $0x7fc00000, (R10)
+	MOVL $0x7fc00000, (R11)
+geglur256_done:
+	VZEROUPPER
+	RET
+
+TEXT ·addLayerNormAVX2(SB),NOSPLIT,$0-64
+	MOVQ x+0(FP), AX
+	MOVQ delta+8(FP), R10
+	MOVQ dst+16(FP), DX
+	MOVQ gain+24(FP), BX
+	MOVQ rows+32(FP), R8
+	MOVQ width+40(FP), R9
+	MOVQ loOut+48(FP), R11
+	MOVQ hiOut+56(FP), R12
+
+	CVTSQ2SD R9, X10
+	VMOVSD ·c256f64+0(SB), X11
+	VDIVSD X10, X11, X10
+	VMOVSD ·c256f64+8(SB), X12
+	VPXOR Y13, Y13, Y13
+	VPXOR Y14, Y14, Y14
+	VPXOR Y15, Y15, Y15
+
+aln256_row:
+	// Pass 1: x += delta and mean in float64.
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	MOVQ AX, SI
+	MOVQ R10, DI
+	MOVQ R9, CX
+aln256_mean:
+	VMOVUPS (SI), Y2
+	VADDPS (DI), Y2, Y2
+	VMOVUPS Y2, (SI)
+	VCVTPS2PD X2, Y3
+	VADDPD Y3, Y0, Y0
+	VEXTRACTF128 $1, Y2, X2
+	VCVTPS2PD X2, Y3
+	VADDPD Y3, Y1, Y1
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JNE aln256_mean
+
+	VADDPD Y1, Y0, Y0
+	HSUM256_F64(Y0, X0, X3)
+	VMULSD X10, X0, X0
+	VBROADCASTSD X0, Y6
+
+	// Pass 2: centered variance sum((x - mean64)^2) in float64.
+	VPXOR Y1, Y1, Y1
+	VPXOR Y7, Y7, Y7
+	MOVQ AX, SI
+	MOVQ R9, CX
+aln256_var:
+	VCVTPS2PD 0(SI), Y2
+	VCVTPS2PD 16(SI), Y3
+	VSUBPD Y6, Y2, Y2
+	VSUBPD Y6, Y3, Y3
+	VFMADD231PD Y2, Y2, Y1
+	VFMADD231PD Y3, Y3, Y7
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JNE aln256_var
+
+	VADDPD Y7, Y1, Y1
+	HSUM256_F64(Y1, X1, X3)
+	VMULSD X10, X1, X1
+	VADDSD X12, X1, X1
+	VSQRTSD X1, X1, X1
+	VDIVSD X1, X11, X1
+	VCVTSD2SS X0, X0, X0
+	VCVTSD2SS X1, X1, X1
+	VBROADCASTSS X0, Y4
+	VBROADCASTSS X1, Y5
+
+	MOVQ AX, SI
+	MOVQ DX, DI
+	MOVQ BX, R13
+	MOVQ R9, CX
+aln256_norm:
+	VMOVUPS (SI), Y2
+	VSUBPS Y4, Y2, Y2
+	VMULPS Y5, Y2, Y2
+	VMULPS (R13), Y2, Y2
+	VMOVUPS Y2, (DI)
+	VMINPS Y2, Y14, Y14
+	VMAXPS Y2, Y15, Y15
+	VCMPPS $3, Y2, Y2, Y6
+	VORPS Y6, Y13, Y13
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $32, R13
+	SUBQ $8, CX
+	JNE aln256_norm
+
+	LEAQ (AX)(R9*4), AX
+	LEAQ (R10)(R9*4), R10
+	LEAQ (DX)(R9*4), DX
+	DECQ R8
+	JNE aln256_row
+
+	HMIN256(Y14, X14, X3)
+	HMAX256(Y15, X15, X3)
+	VMOVSS X14, (R11)
+	VMOVSS X15, (R12)
+	VPTEST Y13, Y13
+	JE aln256_done
+	MOVL $0x7fc00000, (R11)
+	MOVL $0x7fc00000, (R12)
+aln256_done:
+	VZEROUPPER
+	RET
+
+TEXT ·addAVX2(SB),NOSPLIT,$0-24
+	MOVQ dst+0(FP), DX
+	MOVQ src+8(FP), AX
+	MOVQ n+16(FP), CX
+add256_loop:
+	VMOVUPS (DX), Y0
+	VADDPS (AX), Y0, Y0
+	VMOVUPS Y0, (DX)
+	ADDQ $32, AX
+	ADDQ $32, DX
+	SUBQ $8, CX
+	JNE add256_loop
+	VZEROUPPER
+	RET
+
+TEXT ·addScaledAVX2(SB),NOSPLIT,$0-28
+	MOVQ dst+0(FP), DX
+	MOVQ src+8(FP), AX
+	MOVQ n+16(FP), CX
+	VBROADCASTSS scale+24(FP), Y1
+addsc256_loop:
+	VMOVUPS (DX), Y0
+	VFMADD231PS (AX), Y1, Y0
+	VMOVUPS Y0, (DX)
+	ADDQ $32, AX
+	ADDQ $32, DX
+	SUBQ $8, CX
+	JNE addsc256_loop
+	VZEROUPPER
+	RET
+
+TEXT ·ropeAVX2(SB),NOSPLIT,$0-24
+	MOVQ dst+0(FP), DX
+	MOVQ src+8(FP), AX
+	MOVQ rot+16(FP), BX
+	MOVQ $4, CX
+rope256_loop:
+	VMOVUPS 0(AX), Y0
+	VMOVUPS 128(AX), Y1
+	VMOVUPS 0(BX), Y2
+	VMOVUPS 128(BX), Y3
+	VMULPS Y2, Y0, Y4
+	VFNMADD231PS Y3, Y1, Y4
+	VMULPS Y2, Y1, Y5
+	VFMADD231PS Y3, Y0, Y5
+	VMOVUPS Y4, 0(DX)
+	VMOVUPS Y5, 128(DX)
+	ADDQ $32, AX
+	ADDQ $32, BX
+	ADDQ $32, DX
+	DECQ CX
+	JNE rope256_loop
+	VZEROUPPER
+	RET
+
+TEXT ·scoreTileAVX2(SB),NOSPLIT,$0-32
+	MOVQ dst+0(FP), DX
+	MOVQ query+8(FP), AX
+	MOVQ keys+16(FP), BX
+	MOVQ stride+24(FP), SI
+	MOVQ $64, CX
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+scores256_loop:
+	VBROADCASTSS (AX), Y2
+	VFMADD231PS 0(BX), Y2, Y0
+	VFMADD231PS 32(BX), Y2, Y1
+	ADDQ $4, AX
+	LEAQ (BX)(SI*4), BX
+	DECQ CX
+	JNE scores256_loop
+	VMOVUPS Y0, 0(DX)
+	VMOVUPS Y1, 32(DX)
+	VZEROUPPER
+	RET
+
+TEXT ·poolTileAVX2(SB),NOSPLIT,$0-32
+	MOVQ dst+0(FP), DX
+	MOVQ scores+8(FP), AX
+	MOVQ values+16(FP), BX
+	MOVQ n+24(FP), CX
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+pool256_loop:
+	VBROADCASTSS (AX), Y8
+	VFMADD231PS 0(BX), Y8, Y0
+	VFMADD231PS 32(BX), Y8, Y1
+	VFMADD231PS 64(BX), Y8, Y2
+	VFMADD231PS 96(BX), Y8, Y3
+	VFMADD231PS 128(BX), Y8, Y4
+	VFMADD231PS 160(BX), Y8, Y5
+	VFMADD231PS 192(BX), Y8, Y6
+	VFMADD231PS 224(BX), Y8, Y7
+	ADDQ $4, AX
+	ADDQ $256, BX
+	DECQ CX
+	JNE pool256_loop
+	VMOVUPS Y0, 0(DX)
+	VMOVUPS Y1, 32(DX)
+	VMOVUPS Y2, 64(DX)
+	VMOVUPS Y3, 96(DX)
+	VMOVUPS Y4, 128(DX)
+	VMOVUPS Y5, 160(DX)
+	VMOVUPS Y6, 192(DX)
+	VMOVUPS Y7, 224(DX)
+	VZEROUPPER
+	RET
