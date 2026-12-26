@@ -245,7 +245,7 @@ func downloadVerifiedFile(ctx context.Context, client *http.Client, url, dir str
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", appName+"/"+buildinfo.Version)
+	req.Header.Set("User-Agent", appName+"/"+buildinfo.ModuleVersion())
 
 	resp, err := client.Do(req)
 	if err != nil {

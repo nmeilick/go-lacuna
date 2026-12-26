@@ -21,14 +21,14 @@ func (a *App) versionCommand() *cobra.Command {
 			if a.globals.json {
 				return writeJSON(a.stdout, map[string]any{
 					"name":    appName,
-					"version": buildinfo.Version,
+					"version": buildinfo.ModuleVersion(),
 					"commit":  buildinfo.Commit,
 					"date":    buildinfo.Date,
 					"go":      runtime.Version(),
 					"arch":    runtime.GOOS + "/" + runtime.GOARCH,
 				})
 			}
-			fmt.Fprintf(a.stdout, "%s %s (%s, %s)\n", appName, buildinfo.Version, buildinfo.Commit, buildinfo.Date)
+			fmt.Fprintf(a.stdout, "%s %s (%s, %s)\n", appName, buildinfo.ModuleVersion(), buildinfo.Commit, buildinfo.Date)
 			return nil
 		},
 	})

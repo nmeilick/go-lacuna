@@ -2,9 +2,11 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/nmeilick/go-lacuna/internal/matrix"
 )
@@ -27,7 +29,7 @@ func (a *App) rootCommand() *cobra.Command {
 		Use:              appName,
 		Annotations:      map[string]string{cobra.CommandDisplayNameAnnotation: a.name},
 		Short:            "Detect and redact secrets locally with the Lacuna v10 CPU engine",
-		Long:             "Run Lacuna v10 INT8 secret detection and redaction locally on CPU without Python or ONNX Runtime.\n\nRoot flags must appear before the command name; command flags appear after it.",
+		Long:             "Scan for secrets and redact them locally with Lacuna v10.\n\nPut options like -j and --model before the command, and command flags after it.",
 		SilenceUsage:     true,
 		SilenceErrors:    true,
 		TraverseChildren: true,
@@ -71,6 +73,18 @@ func (a *App) rootCommand() *cobra.Command {
 }
 
 func (a *App) command(cmd *cobra.Command) *cobra.Command {
+	// Cobra otherwise treats an unknown subcommand as a successful help request.
+	if !cmd.Runnable() {
+		cmd.RunE = func(group *cobra.Command, args []string) error {
+			if len(args) != 0 {
+				return newUsageError(
+					fmt.Sprintf("unknown command %q for %q", args[0], group.CommandPath()),
+					fmt.Sprintf("run %q to list commands", group.CommandPath()+" --help"),
+				)
+			}
+			return group.Help()
+		}
+	}
 	cmd.SilenceUsage = true
 	cmd.SilenceErrors = true
 	cmd.SetFlagErrorFunc(a.flagError)
@@ -202,4 +216,37 @@ func exactArgs(n int, name string) cobra.PositionalArgs {
 			fmt.Sprintf("usage: %s", cmd.UseLine()),
 		)
 	}
+}
+
+// Complete lists command and flag names directly. Cobra's shell protocol can
+// log the entire input, including --text values, when flag parsing fails.
+func Complete(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	root := NewApp(appName, strings.NewReader(""), io.Discard, io.Discard).rootCommand()
+	word := args[len(args)-1]
+	cmd, rest, err := root.Traverse(args[:len(args)-1])
+	if err != nil {
+		return nil
+	}
+	cmd.InitDefaultHelpFlag()
+	if err := cmd.ParseFlags(rest); err != nil || cmd.Flags().ArgsLenAtDash() >= 0 {
+		return nil
+	}
+	var choices []string
+	if strings.HasPrefix(word, "-") {
+		cmd.Flags().VisitAll(func(f *pflag.Flag) {
+			if !f.Hidden && f.Deprecated == "" && strings.HasPrefix("--"+f.Name, word) {
+				choices = append(choices, "--"+f.Name)
+			}
+		})
+	} else if cmd.Flags().NArg() == 0 {
+		for _, child := range cmd.Commands() {
+			if child.IsAvailableCommand() && strings.HasPrefix(child.Name(), word) {
+				choices = append(choices, child.Name())
+			}
+		}
+	}
+	return choices
 }

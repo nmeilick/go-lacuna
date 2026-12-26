@@ -43,10 +43,14 @@ func (a *App) flagError(cmd *cobra.Command, err error) error {
 	if err == nil {
 		return nil
 	}
+	hint := fmt.Sprintf("run %q for usage", cmd.CommandPath()+" --help")
+	if cmd.HasParent() {
+		hint += fmt.Sprintf(". For global options, run %q and put them before the command", a.name+" --help")
+	}
 	return &cliError{
 		code: exitError,
 		msg:  err.Error(),
-		hint: fmt.Sprintf("run %q for usage", cmd.CommandPath()+" --help"),
+		hint: hint,
 		err:  err,
 	}
 }
